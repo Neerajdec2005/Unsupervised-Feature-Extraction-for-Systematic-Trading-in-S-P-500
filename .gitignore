@@ -1,0 +1,19 @@
+# macOS
+.DS_Store
+
+# Virtual environments
+quant-env/
+quant-env-3.13/
+
+# Jupyter
+.ipynb_checkpoints/
+**/.ipynb_checkpoints/
+
+# Python cache
+__pycache__/
+**/__pycache__/
+*.pyc
+*.pyo
+
+# Generated output files
+SP500 Unsupervised ML/sp500.xlsx
