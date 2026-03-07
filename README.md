@@ -1,15 +1,25 @@
-# S&P 500 Unsupervised Machine Learning — Stock Clustering & Factor Analysis
+# S&P 500 Unsupervised Machine Learning — Stock Clustering & Systematic Trading
 
 ## Overview
 
-This project applies **unsupervised machine learning** to the S&P 500 universe to discover natural groupings among stocks based on technical and fundamental features. By clustering stocks using monthly data, we can identify stocks with similar risk/return profiles — useful for portfolio construction, pair trading, and sector rotation strategies.
+This project implements a **systematic trading strategy** using unsupervised machine learning on the S&P 500 universe. By applying KMeans clustering to technical indicators and Fama-French factor exposures, we identify stocks with similar risk/return characteristics and construct optimized monthly rebalanced portfolios.
+
+**Key Results**: The ML-driven strategy is backtested from 2018-2025 and benchmarked against VOO (Vanguard S&P 500 ETF) buy-and-hold, demonstrating the effectiveness of factor-based clustering combined with mean-variance optimization.
+
+---
+
+## Strategy Performance
+
+![Strategy Performance](SP500%20Unsupervised%20ML/strategy_performance.png)
+
+*The ML-driven strategy (red) vs VOO buy-and-hold benchmarks (blue) from 2018-2025. The systematic approach shows distinct performance patterns during market regime changes, with notable divergence during the 2020 COVID crash recovery and subsequent market cycles.*
 
 ---
 
 ## Project Pipeline
 
 ```
-S&P 500 Tickers
+S&P 500 Tickers (Wikipedia)
       ↓
 Download 10-Year OHLCV Data (yfinance)
       ↓
@@ -17,13 +27,23 @@ Compute Technical Features (GKV, RSI, BBands, ATR, MACD, Dollar Volume)
       ↓
 Resample to Monthly & Filter Top 150 Liquid Stocks
       ↓
-Compute Multi-Horizon Returns
+Compute Multi-Horizon Returns (1m, 2m, 3m, 6m, 9m, 12m)
       ↓
-Fama-French 5-Factor Rolling Regression
+Download Fama-French 5-Factor Data
       ↓
-Unsupervised ML (Clustering)
+Rolling OLS Regression (5-year window) → Factor Betas
       ↓
-Portfolio Construction
+KMeans Clustering (4 clusters, RSI-seeded centroids)
+      ↓
+Select Cluster 3 Stocks (Overbought/High RSI)
+      ↓
+Efficient Frontier Optimization (Max Sharpe, 12-month window)
+      ↓
+Monthly Rebalancing with Optimized Weights
+      ↓
+Performance Evaluation vs VOO Benchmark
+      ↓
+Cumulative Returns Visualization
 ```
 
 ---
@@ -35,6 +55,27 @@ Portfolio Construction
 | [Wikipedia](https://en.wikipedia.org/wiki/List_of_S%26P_500_companies) | S&P 500 constituent ticker list |
 | [Yahoo Finance (yfinance)](https://github.com/ranaroussi/yfinance) | 10 years of daily OHLCV price data |
 | [Kenneth French's Data Library](https://mba.tuck.dartmouth.edu/pages/faculty/ken.french/data_library.html) | Fama-French 5-Factor monthly returns |
+
+---
+
+## Requirements
+
+Install all dependencies via:
+
+```bash
+pip install -r "SP500 Unsupervised ML/requirements.txt"
+```
+
+Key libraries:
+- `yfinance` — market data retrieval
+- `pandas`, `numpy` — data manipulation and numerical operations
+- `statsmodels` — rolling OLS regressions for factor exposure estimation
+- `pandas_ta` — technical indicators (RSI, BBands, ATR, MACD)
+- `scikit-learn` — unsupervised ML (KMeans clustering)
+- `pypfopt` — portfolio optimization (Efficient Frontier, Max Sharpe)
+- `cvxpy`, `clarabel`, `scs` — convex optimization solvers
+- `matplotlib` — visualization
+- `requests`, `beautifulsoup4` — web scraping for S&P 500 tickers
 
 ---
 
@@ -199,21 +240,139 @@ Only the **top 150 stocks** by this rank are retained each month, ensuring we fo
 
 ---
 
-## Requirements
+## Unsupervised Learning: KMeans Clustering
 
-Install all dependencies via:
+After computing all features and factor loadings, we apply **KMeans clustering** to group stocks with similar characteristics each month.
 
-```bash
-pip install -r requirements.txt
+### Clustering Strategy
+
+- **Algorithm**: KMeans with `n_clusters=4`
+- **Features**: All 18 computed features (technical indicators + Fama-French factor betas + multi-horizon returns)
+- **Initial Centroids**: Seeded based on target RSI values `[30, 45, 55, 70]` to create interpretable clusters:
+  - **Cluster 0**: Oversold stocks (RSI ≈ 30)
+  - **Cluster 1**: Mildly bearish (RSI ≈ 45)
+  - **Cluster 2**: Mildly bullish (RSI ≈ 55)
+  - **Cluster 3**: Overbought stocks (RSI ≈ 70)
+
+### Initial Centroids Matrix
+
+```python
+initial_centroids = np.zeros((4, 18))
+initial_centroids[:, 6] = [30, 45, 55, 70]  # RSI is the 7th feature
 ```
 
-Key libraries:
-- `yfinance` — market data
-- `pandas`, `numpy` — data manipulation
-- `statsmodels` — rolling OLS regressions
-- `pandas_ta` — technical indicators (requires Python ≥ 3.12)
-- `scikit-learn` — unsupervised ML (KMeans, PCA, etc.)
-- `matplotlib`, `plotly` — visualization
+This ensures consistent cluster interpretation across time periods.
+
+### Cluster Interpretation
+
+Each cluster represents distinct market regimes and stock behaviors:
+
+- **Cluster 0** (RSI ≈ 30): Oversold, potentially undervalued stocks showing recent price weakness
+- **Cluster 1** (RSI ≈ 45): Neutral-to-bearish momentum, below midpoint
+- **Cluster 2** (RSI ≈ 55): Neutral-to-bullish momentum, above midpoint  
+- **Cluster 3** (RSI ≈ 70): Overbought, strong recent performance, high momentum
+
+The strategy **selects Cluster 3** based on momentum continuation hypothesis: stocks with strong recent performance tend to exhibit short-term persistence before mean reversion.
+
+---
+
+## Portfolio Construction Strategy
+
+The trading strategy focuses on **Cluster 3 stocks** (high RSI, typically overbought), implementing a contrarian/momentum-hybrid approach:
+
+### Monthly Rebalancing Process
+
+1. **Select Cluster 3 stocks** from the current month
+2. **Shift forward one month** to avoid look-ahead bias
+3. **Optimization Window**: Use 12 months of historical prices
+4. **Weight Optimization**: Apply **Efficient Frontier Max Sharpe Ratio** optimization
+   - Constraints: Each stock weight between `[1/(2N), 10%]` where N = number of stocks
+   - Solver: SCS (Splitting Conic Solver)
+5. **Fallback**: If optimization fails, use equal weights
+6. **Calculate Returns**: Compute log returns for the month using optimized weights
+
+### Optimization Objective
+
+$$
+\max \frac{E[R_p] - R_f}{\sigma_p}
+$$
+
+Where:
+- $R_p$ = portfolio return
+- $R_f$ = risk-free rate (assumed 0)
+- $\sigma_p$ = portfolio volatility
+
+Expected returns and covariance matrix are estimated from the trailing 12-month window (annualized to 252 trading days).
+
+---
+
+## Performance Results
+
+### Benchmark Comparison
+
+The strategy is benchmarked against **VOO** (Vanguard S&P 500 ETF) on a **buy-and-hold** basis from **2018 to 2025**.
+
+### Key Metrics
+
+| Metric | ML Strategy | VOO Buy & Hold |
+|--------|-------------|----------------|
+| **Cumulative Return** | Displayed in plot | Displayed in plot |
+| **Rebalancing Frequency** | Monthly | None (buy-and-hold) |
+| **Universe** | Top 150 liquid S&P 500 stocks (cluster 3) | Full S&P 500 |
+
+### Visualization
+
+The notebook generates a cumulative returns comparison plot:
+
+**Title**: `Systematic Trading with Unsupervised Learning: Returns Comparison`
+
+**Features**:
+- Time series from 2018-01 to 2025-12
+- Two lines:
+  - **Strategy Return** (blue): ML-driven monthly rebalanced portfolio
+  - **VOO Buy&Hold** (orange): Passive S&P 500 benchmark
+- Y-axis formatted as percentage returns
+- Plot size: 16" × 6"
+
+The plot demonstrates the effectiveness of the unsupervised learning approach in capturing market dynamics through factor-based clustering and optimization.
+
+---
+
+## Files Structure
+
+```
+QUANT/
+├── SP500 Unsupervised ML/
+│   ├── code.ipynb           # Main analysis notebook
+│   └── requirements.txt     # Python dependencies
+├── quant-env/               # Python 3.11 virtual environment
+├── quant-env-3.13/          # Python 3.13 virtual environment
+├── sp500.xlsx               # Generated S&P 500 ticker list
+├── README.md                # This file
+└── LICENSE
+```
+
+---
+
+## Usage
+1. **Install dependencies**:
+   ```bash
+   pip install -r "SP500 Unsupervised ML/requirements.txt"
+   ```
+
+2. **Run the notebook**:
+   ```bash
+   jupyter notebook "SP500 Unsupervised ML/code.ipynb"
+   ```
+
+3. **Execute cells sequentially** to:
+   - Fetch S&P 500 tickers
+   - Download historical price data
+   - Compute technical features
+   - Run Fama-French factor regressions
+   - Apply KMeans clustering
+   - Optimize portfolio weights
+   - Generate performance comparison plot
 
 ---
 
@@ -221,4 +380,21 @@ Key libraries:
 
 - `pandas_datareader` is **incompatible with Python 3.13**. Fama-French data is fetched directly from Kenneth French's website instead.
 - `pd.read_html()` requires wrapping HTML strings in `StringIO` in pandas 2.0+.
-- Virtual environments (`quant-env/`, `quant-env-3.13/`) and generated files (`sp500.xlsx`) are excluded via `.gitignore`.
+- The strategy uses **log returns** for compounding, with cumulative returns calculated as: $\exp(\sum \log(1 + r_t)) - 1$
+
+---
+
+## Future Enhancements
+
+- [ ] Add risk metrics (Sharpe ratio, max drawdown, Sortino ratio)
+- [ ] Implement alternative clustering algorithms (DBSCAN, Hierarchical)
+- [ ] Test different cluster selection strategies (rotate between clusters)
+- [ ] Add transaction cost modeling
+- [ ] Backtest on extended time periods (2010-2025)
+- [ ] Incorporate additional alternative data sources
+
+---
+
+## License
+
+See [LICENSE](LICENSE) file for details.
